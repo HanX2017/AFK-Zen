@@ -1,0 +1,7 @@
+* text=auto
+*.cmd text eol=crlf
+*.vbs text eol=crlf
+*.exe binary
+*.dll binary
+*.pyd binary
+*.zip binary

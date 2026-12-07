@@ -1,0 +1,2 @@
+playwright==1.65.3
+pyinstaller==6.17.0
