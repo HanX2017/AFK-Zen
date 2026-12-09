@@ -97,10 +97,16 @@ class TrackingDelivery:
             session = str(row.get("session_id", ""))
             if status in ("play", "start"):
                 self.sessions[key] = session
+            position = params.get("current_time")
+            if type(position) not in (int, float) or not math.isfinite(position):
+                position = None
             record = {"name": row["event_name"], "status": status, "path": path,
                       "timestamp": row.get("event_timestamp", 0), "batch": self.sequence,
                       "account_present": row.get("user_id") is not None,
                       "_member": str(row.get("user_id")),
+                      "_device": row.get("device_id"),
+                      "_session": row.get("session_id"),
+                      "position_seconds": position,
                       "session_consistent": key not in self.sessions or self.sessions[key] == session,
                       "delivery": "pending"}
             batch.append(record)
@@ -127,7 +133,7 @@ class TrackingDelivery:
         except Exception:
             pass
 
-    def receipt(self, name, status, path, after):
+    def receipt(self, name, status, path, after, *, start_after=None, player_seconds=None):
         records = [r for r in self.records if r["name"] == name and r["status"] == status
                    and r["path"] == path and r["timestamp"] >= after]
         if not records:
@@ -137,14 +143,38 @@ class TrackingDelivery:
         safe["account_matches"] = (record["_member"] == self.expected_member) if self.expected_member else None
         safe["verified"] = (record["delivery"] == "accepted" and record["account_present"]
                             and safe["account_matches"] is True and record["session_consistent"])
+        if start_after is not None:
+            start_status = "play" if name == "video_status" else "start"
+            start = max((r for r in self.records
+                         if r["name"] == name and r["status"] == start_status and r["path"] == path
+                         and start_after <= r["timestamp"] <= record["timestamp"]),
+                        key=lambda r: r["timestamp"], default=None)
+            safe["start_event"] = {"delivery": "not_observed"}
+            if start is not None:
+                safe["start_event"] = {
+                    "timestamp": start["timestamp"],
+                    "position_seconds": start["position_seconds"],
+                    "delivery": start["delivery"],
+                    "http_status": start.get("http_status"),
+                    "account_matches": start["_member"] == self.expected_member if self.expected_member else None,
+                    "same_session": start["_session"] == record["_session"]
+                    if start["_session"] and record["_session"] else None,
+                    "same_device": start["_device"] == record["_device"]
+                    if start["_device"] and record["_device"] else None,
+                }
+        if player_seconds is not None:
+            safe["player_position_seconds"] = player_seconds
+            if record["position_seconds"] is not None:
+                safe["position_difference_seconds"] = record["position_seconds"] - player_seconds
         return safe
 
-    def wait(self, page, name, status, after, timeout=45):
+    def wait(self, page, name, status, after, timeout=45, *, start_after=None, player_seconds=None):
         path = urlsplit(page.url).path
         deadline = time.monotonic() + timeout
         self.report.emit("tracking_waiting", event=name, status=status)
         while True:
-            receipt = self.receipt(name, status, path, after)
+            receipt = self.receipt(name, status, path, after,
+                                   start_after=start_after, player_seconds=player_seconds)
             if receipt.get("delivery") in ("accepted", "rejected", "network_error"):
                 break
             if time.monotonic() >= deadline or page.is_closed():
@@ -308,15 +338,18 @@ class RuntimeControls:
 
 
 class PlaybackQueries:
-    def __init__(self, context, report, controls, clock=time.monotonic, source_page=None):
+    def __init__(self, context, report, controls, clock=time.monotonic, source_page=None,
+                 session_idle_ms=20*60*1000):
         self.context, self.report, self.controls, self.clock = context, report, controls, clock
+        self.source = source_page
         self.page = None
         self.last_enabled = False
         self.last_interval = None
         self.next_at = math.inf
         self.query_id = 0
-        self.session_keeper = (SiteSessionKeeper(context, source_page, report, clock=clock)
-                               if source_page and TrackingDelivery.applies(source_page) else None)
+        self.session_keeper = (SiteSessionKeeper(context, self.source, report, clock=clock,
+                                                 idle_ms=session_idle_ms)
+                               if self.source and TrackingDelivery.applies(self.source) else None)
 
     def tick(self):
         values = self.controls.read()
@@ -334,9 +367,12 @@ class PlaybackQueries:
         self.query_id = values["query_id"]
         self.report.emit("stats_query_started", immediate=immediate)
         try:
-            if self.page is None or self.page.is_closed():
-                self.page = self.context.new_page()
-            data = read_stats(self.page, timeout=15000)
+            if self.source:
+                data = read_stats_in_place(self.source, timeout=15000)
+            else:
+                if self.page is None or self.page.is_closed():
+                    self.page = self.context.new_page()
+                data = read_stats(self.page, timeout=15000)
             sample = {"time": datetime.now().astimezone().isoformat(), "data": data}
             self.report.summary["stats_samples"].append(sample)
             self.report.summary["stats_samples"] = self.report.summary["stats_samples"][-200:]
@@ -488,6 +524,52 @@ def pump(page, seconds: float, stop: Path):
         page.wait_for_timeout(min(500, max(1, (deadline - time.monotonic()) * 1000)))
 
 
+def stats_fields(data):
+    if not isinstance(data, dict) or not all(k in data for k in ("aggVideoTime", "aggVideoCount")):
+        raise TesterError("個人數據格式已改變，請檢查網站更新。")
+    return {k: data[k] for k in STAT_KEYS if k in data}
+
+
+def read_stats_in_place(page, *, timeout):
+    """Read with the site's existing client, without navigating or opening a tab."""
+    try:
+        result = page.evaluate("""async timeout => {
+            if (document.querySelector('[data-testid="login-submit-button"]')) return { status: 401 };
+            const entry = [...document.scripts].find(script => {
+                if (script.type !== 'module' || !script.src) return false;
+                const url = new URL(script.src);
+                return url.origin === location.origin && /^\\/assets\\/index-[\\w-]+\\.js$/.test(url.pathname);
+            });
+            if (!entry) return {};
+            let timer;
+            try {
+                const query = (async () => {
+                    // This is the site's own authenticated GET client in the current entry bundle.
+                    const { d: client } = await import(entry.src);
+                    if (typeof client?.get !== 'function') return {};
+                    try {
+                        return { data: await client.get('https://aire.ai-zens.com/api/my-data') };
+                    } catch (error) {
+                        const status = /^\\[(\\d{3})\\]/.exec(String(error?.message || ''));
+                        return { status: status ? Number(status[1]) : undefined };
+                    }
+                })();
+                return await Promise.race([query, new Promise(resolve => {
+                    timer = setTimeout(() => resolve({}), timeout);
+                })]);
+            } finally {
+                clearTimeout(timer);
+            }
+        }""", timeout)
+    except Exception as exc:
+        raise TesterError("播放中無法查詢數據，請稍後重試。") from exc
+    if result.get("status") in (401, 403):
+        raise AuthenticationRequired("登入已失效，請重新登入。")
+    if "data" not in result:
+        raise TesterError("播放中無法查詢數據，可在播放停止後立即查詢。")
+    return stats_fields(result["data"])
+
+
 def read_stats(page, *, base=SITE, timeout=30000):
     try:
         with page.expect_response(lambda r: urlsplit(r.url).path == "/api/my-data"
@@ -498,10 +580,7 @@ def read_stats(page, *, base=SITE, timeout=30000):
             raise AuthenticationRequired("登入已失效，請重新登入。")
         if not response.ok:
             raise TesterError(f"個人數據讀取失敗（HTTP {response.status}），請先重新登入。")
-        data = response.json()
-        if not isinstance(data, dict) or not all(k in data for k in ("aggVideoTime", "aggVideoCount")):
-            raise TesterError("個人數據格式已改變，請檢查網站更新。")
-        return {k: data[k] for k in STAT_KEYS if k in data}
+        return stats_fields(response.json())
     except TesterError:
         raise
     except Exception as exc:
@@ -628,6 +707,8 @@ def run_timer(page, config, report, stop, on_tick=None, *, base=SITE, startup_ti
     report.summary["timer"] = result
     report.emit("timer_loading", target_seconds=target)
     started = None
+    event_after = None
+    seconds = 0
     try:
         page.goto(base + "/learn/timer", wait_until="domcontentloaded", timeout=45000)
         hours = page.get_by_test_id("timer-hour-digit")
@@ -671,7 +752,8 @@ def run_timer(page, config, report, stop, on_tick=None, *, base=SITE, startup_ti
                     advanced, last_remaining = now, state["remaining_seconds"]
                 if state["ended"]:
                     if delivery and delivery.applies(page):
-                        receipt = delivery.wait(page, "timer_status", "ended", event_after)
+                        receipt = delivery.wait(page, "timer_status", "ended", event_after,
+                                                start_after=event_after, player_seconds=seconds)
                         result["last_receipt"] = receipt
                         require_delivery(receipt)
                     result["completed_seconds"] += seconds
@@ -706,13 +788,15 @@ def run_timer(page, config, report, stop, on_tick=None, *, base=SITE, startup_ti
         if started:
             result["wall_seconds"] = round(time.monotonic() - started, 3)
         try:
-            running = bool(timer_state(page, 60).get("running"))
+            state = timer_state(page, seconds)
         except Exception:
-            running = False
+            state = None
         pause_after = int(time.time() * 1000)
         stop_timer(page)
-        if running and delivery and delivery.applies(page):
-            result["stop_receipt"] = delivery.wait(page, "timer_status", "pause", pause_after)
+        if state and state["running"] and delivery and delivery.applies(page):
+            elapsed = min(seconds, max(0, seconds - state["remaining_seconds"]))
+            result["stop_receipt"] = delivery.wait(page, "timer_status", "pause", pause_after,
+                                                   start_after=event_after, player_seconds=elapsed)
 
 
 def start_media(page, stop: Path, *, timeout=45):
@@ -773,7 +857,8 @@ def play_course(page, url, config, report, stop, *, startup_timeout=45, on_tick=
                     next_log = now + 5
                 if state["ended"]:
                     if delivery and delivery.applies(page):
-                        receipt = delivery.wait(page, "video_status", "ended", event_after)
+                        receipt = delivery.wait(page, "video_status", "ended", event_after,
+                                                start_after=event_after, player_seconds=state["current_time"])
                         result["last_receipt"] = receipt
                         require_delivery(receipt)
                     result["status"] = "ended"
@@ -800,7 +885,8 @@ def play_course(page, url, config, report, stop, *, startup_timeout=45, on_tick=
         pause_after = int(time.time() * 1000)
         pause_media(page)
         if running and delivery and delivery.applies(page):
-            result["stop_receipt"] = delivery.wait(page, "video_status", "pause", pause_after)
+            result["stop_receipt"] = delivery.wait(page, "video_status", "pause", pause_after,
+                                                   start_after=event_after, player_seconds=state["current_time"])
 
 
 def run(root: Path, config: dict, stop: Path, control=None):
@@ -817,8 +903,13 @@ def run(root: Path, config: dict, stop: Path, control=None):
             try:
                 check_stop(stop)
                 require_identity(page, report)
-                queries = PlaybackQueries(context, report, controls, source_page=page)
-                if config.get("activity_mode", "courses") == "timer":
+                is_timer = config.get("activity_mode", "courses") == "timer"
+                # The site expires idle sessions at 30 minutes. Leave margin without
+                # opening an extra page in a course lasting less than 25 minutes.
+                idle_minutes = 20 if is_timer else 25
+                queries = PlaybackQueries(context, report, controls, source_page=page,
+                                          session_idle_ms=idle_minutes * 60 * 1000)
+                if is_timer:
                     run_timer(page, config, report, stop, on_tick=queries.tick, delivery=delivery)
                 else:
                     if config.get("course_stop_enabled", False):

@@ -186,7 +186,8 @@ class ConfigTests(unittest.TestCase):
         def send(status, session="s1", member="member-a", timestamp=10):
             request = MagicMock()
             request.post_data_json = [{"event_name": "timer_status", "event_timestamp": timestamp,
-                "event_params": {"status": status}, "user_id": member, "session_id": session,
+                "event_params": {"status": status, "current_time": 0 if status == "start" else 60},
+                "user_id": member, "session_id": session, "device_id": "private-device",
                 "page_location": "https://www.ai-zens.com/learn/timer"}]
             delivery.request(request)
             return request
@@ -196,6 +197,17 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(delivery.receipt("timer_status", "ended", "/learn/timer", 15)["verified"])
         delivery.response(end, 202)
         self.assertTrue(delivery.receipt("timer_status", "ended", "/learn/timer", 15)["verified"])
+        paired = delivery.receipt("timer_status", "ended", "/learn/timer", 15,
+                                  start_after=10, player_seconds=59)
+        self.assertEqual(paired["start_event"], {"timestamp": 10, "position_seconds": 0,
+                                                "delivery": "accepted", "http_status": 202,
+                                                "account_matches": True, "same_session": True, "same_device": True})
+        self.assertEqual(paired["position_difference_seconds"], 1)
+        for private_value in ("member-a", "s1", "private-device"):
+            self.assertNotIn(private_value, json.dumps(paired))
+        stale = delivery.receipt("timer_status", "ended", "/learn/timer", 15, start_after=15)
+        self.assertEqual(stale["start_event"]["delivery"], "not_observed")
+        self.assertTrue(stale["verified"])
         changed = send("ended", session="s2", timestamp=30)
         delivery.response(changed, 202)
         receipt = delivery.receipt("timer_status", "ended", "/learn/timer", 25)
@@ -373,6 +385,12 @@ class Fixture(BaseHTTPRequestHandler):
             mime = "text/html"
         elif self.path == "/tone.wav":
             data, mime = self.tone, "audio/wav"
+        elif self.path == "/assets/index-test.js":
+            data = b"""export const d = { async get(url) {
+                if (url !== 'https://aire.ai-zens.com/api/my-data') throw new Error('wrong URL');
+                return (await fetch('/api/my-data')).json();
+            } };"""
+            mime = "text/javascript"
         elif self.path.startswith("/api/my-data"):
             Fixture.stats_reads += 1
             # Deliberately unchanged, to verify unchanged data is not a playback failure.
@@ -387,6 +405,7 @@ class Fixture(BaseHTTPRequestHandler):
             mime = "text/html"
         else:
             data = '''<!doctype html><meta charset="utf-8">
+              <script type="module" src="/assets/index-test.js"></script>
               <video id="v" src="/tone.wav" controls preload="auto"></video>
               <button onclick="v.play()">播放影片</button>
               <script>for(const type of ['play','pause','ended']) {
@@ -596,7 +615,7 @@ class BrowserTests(unittest.TestCase):
                 context.close()
                 report.finish("stopped")
 
-    def test_query_uses_another_page_without_interrupting_video(self):
+    def test_query_reads_stats_in_player_without_navigation_or_new_tab(self):
         from playwright.sync_api import sync_playwright
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), sync_playwright() as p:
             root = Path(tmp)
@@ -605,15 +624,14 @@ class BrowserTests(unittest.TestCase):
             report = runner.Report(root, enabled=False)
             controls = runner.RuntimeControls(runner.DEFAULTS)
             controls.values["query_id"] = 1
-            queries = runner.PlaybackQueries(context, report, controls)
-            read = functools.partial(runner.read_stats, base=self.base)
+            queries = runner.PlaybackQueries(context, report, controls, source_page=page)
             try:
-                with patch.object(runner, "read_stats", read):
-                    result = runner.play_course(page, self.base + "/player", runner.DEFAULTS, report, root / "stop", on_tick=queries.tick)
+                result = runner.play_course(page, self.base + "/player", runner.DEFAULTS, report, root / "stop", on_tick=queries.tick)
                 self.assertEqual(result["status"], "ended")
                 self.assertEqual(page.url, self.base + "/player")
-                self.assertNotEqual(queries.page, page)
+                self.assertEqual(context.pages, [page])
                 self.assertEqual(Fixture.stats_reads, 1)
+                self.assertEqual(report.summary["stats_samples"][0]["data"]["aggVideoTime"], 239.9)
                 self.assertEqual(len([e for e in Fixture.events if e["status"] == "play"]), 1)
             finally:
                 context.close()
